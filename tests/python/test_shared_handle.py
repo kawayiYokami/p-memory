@@ -8,6 +8,7 @@
 """
 
 import threading
+import time
 
 import pytest
 
@@ -65,22 +66,24 @@ def test_close_is_idempotent_and_does_not_steal_others(tmp_path):
 def test_concurrent_close_decrements_once(tmp_path):
     """同一实例被多个线程同时关闭，只能减一次计数。
 
-    `_closed` 的检查与置位必须在锁内：check-then-act 会让多个线程同时越过检查，
-    把别人的句柄一起关掉。
+    `_closed` 的检查必须在锁内。这里用「主线程先持锁、两个线程都卡在锁外」
+    构造确定性竞态：把检查放到锁外，两个线程都会越过它，后一个看到计数只剩 1
+    就把表项删掉、把别人还在用的句柄关掉。
     """
+    from p_memory.api import _HANDLES_LOCK
+
     root = str(tmp_path / "concurrent")
     first = KnowledgeBase(root)
     second = KnowledgeBase(root)
 
-    barrier = threading.Barrier(4)
-
-    def closer() -> None:
-        barrier.wait()
-        first.close()
-
-    threads = [threading.Thread(target=closer) for _ in range(4)]
-    for thread in threads:
-        thread.start()
+    threads = [threading.Thread(target=first.close) for _ in range(2)]
+    _HANDLES_LOCK.acquire()
+    try:
+        for thread in threads:
+            thread.start()
+        time.sleep(0.2)  # 两个线程都已越过检查、卡在锁外
+    finally:
+        _HANDLES_LOCK.release()
     for thread in threads:
         thread.join()
 
@@ -107,3 +110,5 @@ def test_closed_instance_rejects_every_entry_point(tmp_path):
         kb.unregister_event_sink()
     with pytest.raises(ClosedError):
         kb.register_reranker(lambda query, docs: [0.0] * len(docs))
+    with pytest.raises(ClosedError):
+        kb.embeddings.register_embedder("space", lambda texts: [[0.0] * 4 for _ in texts])

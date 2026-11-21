@@ -14,33 +14,19 @@ from .models import (EmbeddingSpace, EntityInput, EventInput, MemoryInput,
                      NoteChunksInput, NoteFileInput, Page, ReadFilter, RecordKind, RelationInput,
                      SearchResult, WriteReceipt)
 
-# 数据目录 -> 句柄条目。
+# 数据目录 -> [native 句柄, 引用计数]。
 #
 # 目录锁是进程级的：同一目录在进程里只能打开一次，第二次会抛 LockedError。
 # 所以这里做共享——同路径的多个 KnowledgeBase 拿同一个句柄，各自 close 只减
 # 计数，减到零才真正关闭。
 #
+# 打开与关闭都在这把锁里完成，表的状态与 native 的状态因此是原子的：
+# 不存在「表里已经没有、native 却还开着」的窗口，也就不需要额外的关闭状态机。
+#
 # 这张表挂在包模块上而不是调用方：宿主应用（比如插件框架）重载自己的模块时，
 # 不会重载 p_memory，表就还在，新的调用方拿到的仍是同一个句柄，不会撞锁。
-class _Handle:
-    """一个数据目录的共享句柄。
-
-    closing 标记在「已经决定关、但 native 还没关完」这段窗口里为真：新构造看到
-    它就等，而不是去抢还没释放的目录锁。
-    """
-
-    __slots__ = ("native", "count", "closing")
-
-    def __init__(self, native):
-        self.native = native
-        self.count = 1
-        self.closing = False
-
-
-_HANDLES: dict[str, _Handle] = {}
+_HANDLES: dict[str, list] = {}
 _HANDLES_LOCK = threading.RLock()
-# 关库完成或回滚时唤醒正在等这个路径的构造方
-_HANDLES_CHANGED = threading.Condition(_HANDLES_LOCK)
 
 
 def _json(value: Any) -> str:
@@ -95,23 +81,16 @@ class KnowledgeBase:
         key = os.path.realpath(os.fspath(path))
         self._path_key: str | None = key
         self._closed = False
-        with _HANDLES_CHANGED:
-            while True:
-                entry = _HANDLES.get(key)
-                if entry is None:
-                    # 打开动作在锁内：native open 通常很快，而放到锁外就得处理
-                    # 「两个线程同时发现没有、同时去开」的竞态。低频构造，值这个简化。
-                    native = _open_native(_native.NativeKnowledgeBase, os.fspath(path))
-                    _HANDLES[key] = _Handle(native)
-                    self._native = native
-                    return
-                if entry.closing:
-                    # 别人正在关这个目录：等它关完再重新打开，不要抢还没释放的锁
-                    _HANDLES_CHANGED.wait(5.0)
-                    continue
-                entry.count += 1
-                self._native = entry.native
-                return
+        with _HANDLES_LOCK:
+            entry = _HANDLES.get(key)
+            if entry is None:
+                native = _open_native(_native.NativeKnowledgeBase, os.fspath(path))
+                _HANDLES[key] = [native, 1]
+                self._native = native
+            else:
+                # 同路径已有句柄：共用，计数加一。不再去抢目录锁。
+                entry[1] += 1
+                self._native = entry[0]
 
     def _configure(self, namespace: str, scopes: Sequence[str], write_scope: str) -> None:
         if isinstance(scopes, str) or not scopes:
@@ -132,6 +111,10 @@ class KnowledgeBase:
         value._configure(options.pop("namespace", "default"), options.pop("scopes", ("public",)), options.pop("write_scope", "public"))
         if options:
             raise TypeError(f"unexpected options: {', '.join(options)}")
+        # 显式初始化：restore 不走共享表，独占这个目录，close 时直接关。
+        # 不设这两个字段的话，_ensure_open 与 close 就得靠 getattr 兜底。
+        value._path_key = None
+        value._closed = False
         value._native = _open_native(_native.NativeKnowledgeBase.restore, os.fspath(snapshot), os.fspath(directory))
         return value
 
@@ -204,6 +187,7 @@ class KnowledgeBase:
         self._ensure_open()
         _native_call(self._native.register_reranker, callback, max_tokens_total,
                      max_candidates, max_tokens_per_doc, max_tokens_query)
+
     def register_event_sink(self, callback: Callable) -> None:
         """注册事件回调：`callback(event: dict) -> None`。
 
@@ -278,36 +262,24 @@ class KnowledgeBase:
         已删、句柄再也没人关，目录锁会留到进程退出。
         """
         key = getattr(self, "_path_key", None)
-        with _HANDLES_CHANGED:
+        with _HANDLES_LOCK:
             if getattr(self, "_closed", False):
                 return
-            self._closed = True
-            entry: _Handle | None = None
             if key is not None:
                 entry = _HANDLES.get(key)
                 if entry is None:
+                    self._closed = True
                     return
-                if entry.count > 1:
-                    entry.count -= 1
+                if entry[1] > 1:
+                    entry[1] -= 1
+                    self._closed = True
                     return
-                entry.closing = True
-            native = self._native
-
-        try:
-            _unwrap(native.call("close", _json({})))
-        except BaseException:
-            # 关不掉：把状态恢复，让这次关闭可以重试，而不是留下一个谁也关不掉的句柄
-            with _HANDLES_CHANGED:
-                self._closed = False
-                if entry is not None:
-                    entry.closing = False
-                _HANDLES_CHANGED.notify_all()
-            raise
-
-        with _HANDLES_CHANGED:
-            if entry is not None and _HANDLES.get(key) is entry:
-                del _HANDLES[key]
-            _HANDLES_CHANGED.notify_all()
+            # 关 native 就在锁里做：关完才删表项，中间没有窗口；关不掉则表项与
+            # 计数都不动，_closed 也不置位，调用方可以重试。
+            _unwrap(self._native.call("close", _json({})))
+            self._closed = True
+            if key is not None:
+                _HANDLES.pop(key, None)
 
     def __del__(self) -> None:
         """对象被回收时归还句柄。
@@ -559,6 +531,7 @@ class EmbeddingStore:
                           max_tokens_per_text: int | None = None) -> None:
         """注册嵌入回调：`callback(texts: list[str]) -> list[list[float]]`。
         一个向量模型对应一个向量空间，注册即用样本校验，产出不符该空间契约就拒绝绑定。"""
+        self._kb._ensure_open()
         _native_call(self._kb._native.register_embedder, space_id, callback, max_batch, max_tokens_per_text)
 
     def unregister_embedder(self, space_id: str) -> bool:
@@ -722,9 +695,13 @@ class AsyncKnowledgeBase:
 
     async def close(self) -> None:
         async with self._lock:
-            self._closed = True
+            if self._closed:
+                return
+            # 先把底层关掉再置位：底层失败会回滚、可重试，外壳提前置位就把
+            # 这条重试路堵死了，句柄计数会一直漏到 GC。
             if self._sync is not None:
                 await asyncio.to_thread(self._sync.close)
+            self._closed = True
 
     async def __aenter__(self) -> AsyncKnowledgeBase:
         await self._ensure_open()
