@@ -14,7 +14,7 @@ from .models import (EmbeddingSpace, EntityInput, EventInput, MemoryInput,
                      NoteChunksInput, NoteFileInput, Page, ReadFilter, RecordKind, RelationInput,
                      SearchResult, WriteReceipt)
 
-# 数据目录 -> [native 句柄, 引用计数]。
+# 数据目录 -> 句柄条目。
 #
 # 目录锁是进程级的：同一目录在进程里只能打开一次，第二次会抛 LockedError。
 # 所以这里做共享——同路径的多个 KnowledgeBase 拿同一个句柄，各自 close 只减
@@ -22,8 +22,25 @@ from .models import (EmbeddingSpace, EntityInput, EventInput, MemoryInput,
 #
 # 这张表挂在包模块上而不是调用方：宿主应用（比如插件框架）重载自己的模块时，
 # 不会重载 p_memory，表就还在，新的调用方拿到的仍是同一个句柄，不会撞锁。
-_HANDLES: dict[str, list] = {}
-_HANDLES_LOCK = threading.Lock()
+class _Handle:
+    """一个数据目录的共享句柄。
+
+    closing 标记在「已经决定关、但 native 还没关完」这段窗口里为真：新构造看到
+    它就等，而不是去抢还没释放的目录锁。
+    """
+
+    __slots__ = ("native", "count", "closing")
+
+    def __init__(self, native):
+        self.native = native
+        self.count = 1
+        self.closing = False
+
+
+_HANDLES: dict[str, _Handle] = {}
+_HANDLES_LOCK = threading.RLock()
+# 关库完成或回滚时唤醒正在等这个路径的构造方
+_HANDLES_CHANGED = threading.Condition(_HANDLES_LOCK)
 
 
 def _json(value: Any) -> str:
@@ -63,6 +80,10 @@ class KnowledgeBase:
     closed only when the last owner releases it. Another process still gets
     ``LockedError``.
 
+    ``restore()`` is the exception: it writes into a fresh directory and does not
+    join the shared table, so the restored directory is owned by that instance
+    alone.
+
     Scopes are explicit. Public records are not implicitly included when reading
     a private scope. A host must enforce its own authorization before passing
     filters. Instances in different applications should use separate paths.
@@ -74,16 +95,23 @@ class KnowledgeBase:
         key = os.path.realpath(os.fspath(path))
         self._path_key: str | None = key
         self._closed = False
-        with _HANDLES_LOCK:
-            entry = _HANDLES.get(key)
-            if entry is None:
-                native = _open_native(_native.NativeKnowledgeBase, os.fspath(path))
-                _HANDLES[key] = [native, 1]
-                self._native = native
-            else:
-                # 同路径已有句柄：共用，计数加一。不再去抢目录锁。
-                entry[1] += 1
-                self._native = entry[0]
+        with _HANDLES_CHANGED:
+            while True:
+                entry = _HANDLES.get(key)
+                if entry is None:
+                    # 打开动作在锁内：native open 通常很快，而放到锁外就得处理
+                    # 「两个线程同时发现没有、同时去开」的竞态。低频构造，值这个简化。
+                    native = _open_native(_native.NativeKnowledgeBase, os.fspath(path))
+                    _HANDLES[key] = _Handle(native)
+                    self._native = native
+                    return
+                if entry.closing:
+                    # 别人正在关这个目录：等它关完再重新打开，不要抢还没释放的锁
+                    _HANDLES_CHANGED.wait(5.0)
+                    continue
+                entry.count += 1
+                self._native = entry.native
+                return
 
     def _configure(self, namespace: str, scopes: Sequence[str], write_scope: str) -> None:
         if isinstance(scopes, str) or not scopes:
@@ -109,9 +137,17 @@ class KnowledgeBase:
 
     def invoke(self, operation: str, payload: Any = None) -> Any:
         """Call the version 1 JSON protocol directly. Normal users use stores."""
+        self._ensure_open()
+        return _unwrap(self._native.call(operation, _json({} if payload is None else payload)))
+
+    def _ensure_open(self) -> None:
+        """关闭之后一律拒绝。直接调 native 的方法也必须过这一关。
+
+        漏掉的后果是静默失效：`register_event_sink` 在关闭的实例上返回成功，
+        宿主以为挂上了，其实永远收不到事件。
+        """
         if getattr(self, "_closed", False):
             raise ClosedError("knowledge base is closed")
-        return _unwrap(self._native.call(operation, _json({} if payload is None else payload)))
 
     def _filter(self, filter: ReadFilter | None = None) -> dict:
         return {"namespace": self.namespace, "scopes": list(self.scopes), **(filter or {})}
@@ -165,9 +201,9 @@ class KnowledgeBase:
         """注册重排回调：`callback(query: str, documents: list[str]) -> list[float]`。
         库在调用前按声明的条数上限与 token 预算强制截断，两者是与门：候选从前往后取，
         条数先到 `max_candidates`、或累加 token 先超 `max_tokens_total`，就停下不再送。"""
+        self._ensure_open()
         _native_call(self._native.register_reranker, callback, max_tokens_total,
                      max_candidates, max_tokens_per_doc, max_tokens_query)
-
     def register_event_sink(self, callback: Callable) -> None:
         """注册事件回调：`callback(event: dict) -> None`。
 
@@ -177,14 +213,17 @@ class KnowledgeBase:
         库在检索线程里同步调用回调，所以它必须非阻塞——在里面做同步 IO 或
         网络上报会把检索拖住，和慢的重排回调一样。回调抛错只丢这一条事件，
         不影响检索。不注册就完全不产出事件。"""
+        self._ensure_open()
         _native_call(self._native.register_event_sink, callback)
 
     def unregister_event_sink(self) -> bool:
         """注销事件回调，返回此前是否有注册。"""
+        self._ensure_open()
         return self._native.unregister_event_sink()
 
     def event_sink_registered(self) -> bool:
         """当前是否注册了事件回调。"""
+        self._ensure_open()
         return self._native.event_sink_registered()
 
     def health(self) -> dict[str, Any]:
@@ -231,41 +270,57 @@ class KnowledgeBase:
         self.invoke("backup", {"path": os.fspath(path)})
 
     def close(self) -> None:
-        """归还句柄。计数减到零才真正关闭 native 库并释放目录锁。"""
-        if getattr(self, "_closed", False):
-            return
-        key = getattr(self, "_path_key", None)
-        if key is None:
-            # restore() 造出来的实例不走注册表，独占一份，直接关
-            self._closed = True
-            self._shutdown_native()
-            return
-        with _HANDLES_LOCK:
-            entry = _HANDLES.get(key)
-            if entry is None:
-                self._closed = True
-                return
-            if entry[1] > 1:
-                entry[1] -= 1
-                self._closed = True
-                return
-            del _HANDLES[key]
-        self._closed = True
-        self._shutdown_native()
+        """归还句柄。计数减到零才真正关闭 native 库并释放目录锁。
 
-    def _shutdown_native(self) -> None:
-        """真正关闭 native 句柄。此时注册表里已经没有它，不会再有人拿到。"""
-        _unwrap(self._native.call("close", _json({})))
+        顺序是「先标记关闭 → 锁外关 native → 关成功才摘表」。反过来做（先摘表
+        再关）会留一个窗口：表里已经没有它、native 却还握着目录锁，此时同路径
+        新构造会撞 LockedError。关失败则回滚标记，让调用方能重试——否则表项
+        已删、句柄再也没人关，目录锁会留到进程退出。
+        """
+        key = getattr(self, "_path_key", None)
+        with _HANDLES_CHANGED:
+            if getattr(self, "_closed", False):
+                return
+            self._closed = True
+            entry: _Handle | None = None
+            if key is not None:
+                entry = _HANDLES.get(key)
+                if entry is None:
+                    return
+                if entry.count > 1:
+                    entry.count -= 1
+                    return
+                entry.closing = True
+            native = self._native
+
+        try:
+            _unwrap(native.call("close", _json({})))
+        except BaseException:
+            # 关不掉：把状态恢复，让这次关闭可以重试，而不是留下一个谁也关不掉的句柄
+            with _HANDLES_CHANGED:
+                self._closed = False
+                if entry is not None:
+                    entry.closing = False
+                _HANDLES_CHANGED.notify_all()
+            raise
+
+        with _HANDLES_CHANGED:
+            if entry is not None and _HANDLES.get(key) is entry:
+                del _HANDLES[key]
+            _HANDLES_CHANGED.notify_all()
 
     def __del__(self) -> None:
         """对象被回收时归还句柄。
 
         宿主可能没来得及 close（模块重载、异常退出）。没有这一层，引用计数只增
         不减，目录锁会跟着泄漏到进程结束——下一个打开同一路径的调用方直接撞锁。
+
+        接 BaseException：PyO3 的 PanicException 继承自它，native panic 时
+        不能让 __del__ 再抛出去打 "Exception ignored"。
         """
         try:
             self.close()
-        except Exception:
+        except BaseException:
             pass
 
     def __enter__(self) -> KnowledgeBase:

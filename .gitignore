@@ -11,5 +11,6 @@
 /data/
 /.env
 /.pai/
+/target-win/
 /OPTIMIZATION_REPORT.md
 

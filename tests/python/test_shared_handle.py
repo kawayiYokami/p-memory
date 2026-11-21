@@ -7,6 +7,8 @@
 这里锁定行为：同路径共享同一个 native 句柄，引用计数归零才真正关闭并释放锁。
 """
 
+import threading
+
 import pytest
 
 from p_memory import KnowledgeBase
@@ -49,23 +51,59 @@ def test_handle_closes_only_when_last_released(tmp_path):
         third.close()
 
 
-def test_close_is_idempotent(tmp_path):
-    """重复关闭不报错，也不能把计数减成负数。"""
+def test_close_is_idempotent_and_does_not_steal_others(tmp_path):
+    """重复关闭只减一次计数，不能把别人还在用的句柄一起关掉。"""
     root = str(tmp_path / "idempotent")
-    kb = KnowledgeBase(root)
-    kb.close()
-    kb.close()
-
-    again = KnowledgeBase(root)
-    try:
-        assert again.counts()["total"] == 0
-    finally:
-        again.close()
+    first = KnowledgeBase(root)
+    second = KnowledgeBase(root)
+    first.close()
+    first.close()  # 再关一次不该把计数从 1 减到 0
+    assert second.counts()["total"] == 0
+    second.close()
 
 
-def test_closed_instance_rejects_access(tmp_path):
-    """关闭之后的实例一律拒绝访问，而不是把 native 错误透出去。"""
+def test_concurrent_close_decrements_once(tmp_path):
+    """同一实例被多个线程同时关闭，只能减一次计数。
+
+    `_closed` 的检查与置位必须在锁内：check-then-act 会让多个线程同时越过检查，
+    把别人的句柄一起关掉。
+    """
+    root = str(tmp_path / "concurrent")
+    first = KnowledgeBase(root)
+    second = KnowledgeBase(root)
+
+    barrier = threading.Barrier(4)
+
+    def closer() -> None:
+        barrier.wait()
+        first.close()
+
+    threads = [threading.Thread(target=closer) for _ in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert second.counts()["total"] == 0, "并发 close 把别人的句柄关掉了"
+    second.close()
+
+
+def test_closed_instance_rejects_every_entry_point(tmp_path):
+    """关闭之后连直调 native 的方法也必须拒绝。
+
+    这些方法不走 `invoke`，漏掉守卫的后果是静默失效：`register_event_sink`
+    返回成功，宿主以为挂上了，其实永远收不到事件。
+    """
     kb = KnowledgeBase(str(tmp_path / "closed"))
     kb.close()
+
     with pytest.raises(ClosedError):
         kb.invoke("counts")
+    with pytest.raises(ClosedError):
+        kb.register_event_sink(lambda event: None)
+    with pytest.raises(ClosedError):
+        kb.event_sink_registered()
+    with pytest.raises(ClosedError):
+        kb.unregister_event_sink()
+    with pytest.raises(ClosedError):
+        kb.register_reranker(lambda query, docs: [0.0] * len(docs))
